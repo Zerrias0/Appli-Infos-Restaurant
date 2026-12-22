@@ -1,15 +1,32 @@
 /**
  * Relevés cuisine — receives a daily sheet from the phone app, turns it into a
- * PDF and stores it in Google Drive under "Relevés cuisine/<année-mois>/".
+ * PDF and uploads it to the restaurant's kDrive with the Infomaniak API:
+ *   <KDRIVE_DOSSIER>/<année>/<MOIS>/<jour>.pdf
+ *   e.g. CUISINE/TABLEAU DE BORD/2026/DÉCEMBRE/05.pdf
  *
- * Runs as the restaurant owner's Google account (deployed as a web app), so the
- * phone never has to sign in to Google. Access is protected by a shared secret.
+ * Google Apps Script is only used as a free relay that builds the PDF and keeps
+ * the kDrive token off the phone. Nothing is stored in Google Drive.
  *
- * One-time setup: run `setup` from the editor, then deploy as a web app.
+ * Script properties (Paramètres du projet → Propriétés du script):
+ *   TOKEN           secret code typed in the app (created by `setup`)
+ *   KDRIVE_ID       kDrive number (digits after /drive/ in the kDrive web address)
+ *   KDRIVE_TOKEN    Infomaniak API token with the "drive" scope
+ *   KDRIVE_DOSSIER  base folder (default below); `setup` checks that it exists
+ *
+ * One-time setup: fill the properties, run `setup`, then deploy as a web app.
  * See README.md.
  */
 
-var ROOT_FOLDER_NAME = 'Relevés cuisine';
+var API_BASE = 'https://api.infomaniak.com';
+/** kDrive's root directory id, used by `setup` to check the base folder. */
+var ROOT_DIRECTORY_ID = 1;
+var DEFAULT_KDRIVE_DOSSIER = 'CUISINE/TABLEAU DE BORD';
+var KDRIVE_SETTINGS = ['KDRIVE_ID', 'KDRIVE_TOKEN'];
+var MONTHS = [
+  'JANVIER', 'FÉVRIER', 'MARS', 'AVRIL', 'MAI', 'JUIN',
+  'JUILLET', 'AOÛT', 'SEPTEMBRE', 'OCTOBRE', 'NOVEMBRE', 'DÉCEMBRE',
+];
+var MAX_LISTING_PAGES = 50;
 var MAX_TEXT_LENGTH = 500;
 var MAX_ROWS = 100;
 var MAX_ITEMS = 30;
@@ -26,7 +43,11 @@ UserError_.prototype = Object.create(Error.prototype);
 // Entry points
 // ---------------------------------------------------------------------------
 
-/** Run once from the Apps Script editor: creates the secret code and the Drive folder. */
+/**
+ * Run once from the Apps Script editor: creates the secret code, then checks
+ * the kDrive settings and that the base folder exists. Read-only on kDrive,
+ * safe to run again.
+ */
 function setup() {
   var props = PropertiesService.getScriptProperties();
   var token = props.getProperty('TOKEN');
@@ -34,9 +55,28 @@ function setup() {
     token = Utilities.getUuid().replace(/-/g, '').slice(0, 16);
     props.setProperty('TOKEN', token);
   }
-  var folder = getRootFolder_();
+  if (!props.getProperty('KDRIVE_DOSSIER')) props.setProperty('KDRIVE_DOSSIER', DEFAULT_KDRIVE_DOSSIER);
   Logger.log('Code secret à saisir dans l’app : ' + token);
-  Logger.log('Dossier Drive : ' + folder.getUrl());
+
+  var missing = KDRIVE_SETTINGS.filter(function (key) { return !props.getProperty(key); });
+  if (missing.length) {
+    Logger.log('À ajouter dans Paramètres du projet → Propriétés du script : ' + missing.join(', '));
+    return;
+  }
+  try {
+    var config = kdriveConfig_();
+    var check = findFolder_(config, config.dossier);
+    if (check.found) {
+      Logger.log('kDrive OK : les relevés iront dans « ' + config.dossier + '/<année>/<MOIS>/<jour>.pdf ».');
+    } else {
+      Logger.log(
+        'Dossier kDrive introuvable : « ' + config.dossier + ' » (bloque à « ' + check.missing + ' »). ' +
+        'Dossiers présents à cet endroit : ' + (check.siblings.join(', ') || 'aucun') + '. Corrige KDRIVE_DOSSIER.'
+      );
+    }
+  } catch (err) {
+    Logger.log('Problème kDrive : ' + (err instanceof UserError_ ? err.message : String(err)));
+  }
 }
 
 function doPost(e) {
@@ -49,8 +89,8 @@ function doPost(e) {
 
     var payload = validatePayload_(body.payload);
     lock.waitLock(20000);
-    var file = savePdf_(payload);
-    return json_({ ok: true, fileUrl: file.getUrl() });
+    var path = uploadPdf_(kdriveConfig_(), payload);
+    return json_({ ok: true, path: path });
   } catch (err) {
     if (err instanceof UserError_) return json_({ ok: false, error: err.message });
     console.error('doPost failed', err && err.stack ? err.stack : err);
@@ -66,42 +106,122 @@ function doGet() {
 }
 
 // ---------------------------------------------------------------------------
-// Drive
+// kDrive (Infomaniak API v3)
 // ---------------------------------------------------------------------------
 
-function getRootFolder_() {
+function kdriveConfig_() {
   var props = PropertiesService.getScriptProperties();
-  var id = props.getProperty('FOLDER_ID');
-  if (id) {
-    try {
-      var existing = DriveApp.getFolderById(id);
-      if (!existing.isTrashed()) return existing;
-    } catch (ignored) {
-      // Folder deleted or inaccessible: recreate it below.
-    }
+  var missing = KDRIVE_SETTINGS.filter(function (key) { return !props.getProperty(key); });
+  if (missing.length) {
+    throw new UserError_('kDrive pas configuré dans le script : il manque ' + missing.join(', ') + '.');
   }
-  var folder = DriveApp.createFolder(ROOT_FOLDER_NAME);
-  props.setProperty('FOLDER_ID', folder.getId());
-  return folder;
+  var id = String(props.getProperty('KDRIVE_ID')).trim();
+  if (!/^\d+$/.test(id)) throw new UserError_('KDRIVE_ID doit être le numéro du kDrive (chiffres uniquement).');
+
+  return {
+    driveUrl: API_BASE + '/3/drive/' + id + '/',
+    token: String(props.getProperty('KDRIVE_TOKEN')).trim(),
+    dossier: (props.getProperty('KDRIVE_DOSSIER') || DEFAULT_KDRIVE_DOSSIER).replace(/^\/+|\/+$/g, ''),
+  };
 }
 
-function getOrCreateSubfolder_(parent, name) {
-  var matches = parent.getFoldersByName(name);
-  return matches.hasNext() ? matches.next() : parent.createFolder(name);
+/** ['2026', 'DÉCEMBRE', '05.pdf'] for '2026-12-05'. */
+function kdrivePath_(isoDate) {
+  var parts = isoDate.split('-');
+  return [parts[0], MONTHS[Number(parts[1]) - 1], parts[2] + '.pdf'];
 }
 
-/** Saves the PDF; re-sending the same day replaces the previous file. */
-function savePdf_(payload) {
-  var monthFolder = getOrCreateSubfolder_(getRootFolder_(), payload.date.slice(0, 7));
-  var fileName = 'Relevé ' + payload.date + '.pdf';
+function query_(params) {
+  return Object.keys(params)
+    .map(function (key) { return encodeURIComponent(key) + '=' + encodeURIComponent(params[key]); })
+    .join('&');
+}
 
-  var previous = monthFolder.getFilesByName(fileName);
-  while (previous.hasNext()) previous.next().setTrashed(true);
+/** Calls the API (only GET/POST, the methods UrlFetchApp supports) and returns the parsed JSON body. */
+function api_(config, method, route, extra) {
+  var params = {
+    method: method,
+    headers: { Authorization: 'Bearer ' + config.token },
+    muteHttpExceptions: true,
+  };
+  if (extra) {
+    params.payload = extra.payload;
+    params.contentType = extra.contentType;
+  }
+  var response = UrlFetchApp.fetch(config.driveUrl + route, params);
+  var code = response.getResponseCode();
+  if (code === 401 || code === 403) {
+    throw new UserError_('Jeton kDrive refusé : vérifie KDRIVE_TOKEN (portée « drive ») et KDRIVE_ID.');
+  }
+  var body;
+  try {
+    body = JSON.parse(response.getContentText());
+  } catch (err) {
+    throw new UserError_('Réponse illisible de kDrive (code ' + code + ').');
+  }
+  if (code >= 300 || !body || body.result !== 'success') {
+    var reason = body && body.error && body.error.description ? body.error.description : 'code ' + code;
+    throw new UserError_('kDrive a refusé l’envoi : ' + reason);
+  }
+  return body;
+}
 
-  var pdf = Utilities.newBlob(buildHtml_(payload), 'text/html', 'releve.html')
-    .getAs('application/pdf')
-    .setName(fileName);
-  return monthFolder.createFile(pdf);
+/**
+ * Uploads the PDF in a single request. kDrive creates the missing year/month
+ * folders itself, and conflict=version replaces that day's file if it exists.
+ */
+function uploadPdf_(config, payload) {
+  var parts = kdrivePath_(payload.date);
+  var directory = config.dossier + '/' + parts[0] + '/' + parts[1];
+  var pdf = Utilities.newBlob(buildHtml_(payload), 'text/html', 'releve.html').getAs('application/pdf');
+
+  api_(config, 'post', 'upload?' + query_({
+    total_size: pdf.getBytes().length,
+    directory_path: '/' + directory,
+    file_name: parts[2],
+    conflict: 'version',
+  }), { payload: pdf, contentType: 'application/octet-stream' });
+
+  return directory + '/' + parts[2];
+}
+
+/** Lists every child of a directory, following cursor pagination. */
+function listChildren_(config, directoryId) {
+  var children = [];
+  var cursor = null;
+  for (var page = 0; page < MAX_LISTING_PAGES; page++) {
+    var body = api_(config, 'get', 'files/' + directoryId + '/files' + (cursor ? '?' + query_({ cursor: cursor }) : ''));
+    children = children.concat(body.data || []);
+    if (!body.has_more || !body.cursor) break;
+    cursor = body.cursor;
+  }
+  return children;
+}
+
+/** The API marks files with type 'file'; anything else in a listing is a folder. */
+function isFolder_(item) {
+  return item && item.type !== 'file';
+}
+
+/** Walks the folder path from the root; read-only, never creates anything. */
+function findFolder_(config, path) {
+  var current = ROOT_DIRECTORY_ID;
+  var names = path.split('/').filter(function (n) { return n; });
+  for (var i = 0; i < names.length; i++) {
+    var children = listChildren_(config, current);
+    var match = children.filter(function (c) { return c.name === names[i] && isFolder_(c); })[0];
+    if (!match) {
+      return {
+        found: false,
+        missing: names[i],
+        siblings: children
+          .filter(isFolder_)
+          .map(function (c) { return c.name; }),
+      };
+    }
+    current = match.id;
+  }
+  return { found: true };
 }
 
 function json_(value) {

@@ -72,7 +72,7 @@ async function flush(): Promise<void> {
   try {
     const result = await flushQueue(store, settings, (input, init) => fetch(input, init));
     if (result.error) setStatus(result.error, 'error');
-    else if (result.sent > 0) setStatus('Envoyé sur Google Drive ✓', 'ok');
+    else if (result.sent > 0) setStatus('Envoyé sur kDrive ✓', 'ok');
   } finally {
     sending = false;
     sendButton.disabled = false;

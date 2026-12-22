@@ -19,11 +19,11 @@ describe('sendPayload', () => {
   const payload = toPayload(emptyReleve('2026-11-07'));
 
   it('posts the token and payload as plain text to avoid a CORS preflight', async () => {
-    const fetchFn = vi.fn<FetchLike>().mockResolvedValue(jsonResponse({ ok: true, fileUrl: 'https://drive/x' }));
+    const fetchFn = vi.fn<FetchLike>().mockResolvedValue(jsonResponse({ ok: true, path: 'CUISINE/TABLEAU DE BORD/2026/NOVEMBRE/07.pdf' }));
 
     const result = await sendPayload(settings, payload, fetchFn);
 
-    expect(result).toEqual({ fileUrl: 'https://drive/x' });
+    expect(result).toEqual({ path: 'CUISINE/TABLEAU DE BORD/2026/NOVEMBRE/07.pdf' });
     const [url, init] = fetchFn.mock.calls[0];
     expect(url).toBe(settings.scriptUrl);
     expect(init?.method).toBe('POST');
@@ -55,7 +55,7 @@ describe('flushQueue', () => {
     const store = createStore(memoryStorage());
     store.enqueue(toPayload(emptyReleve('2026-11-07')));
     store.enqueue(toPayload(emptyReleve('2026-11-08')));
-    const fetchFn = vi.fn<FetchLike>().mockImplementation(async () => jsonResponse({ ok: true, fileUrl: 'u' }));
+    const fetchFn = vi.fn<FetchLike>().mockImplementation(async () => jsonResponse({ ok: true, path: 'p' }));
 
     const result = await flushQueue(store, settings, fetchFn);
 
@@ -69,7 +69,7 @@ describe('flushQueue', () => {
     store.enqueue(toPayload(emptyReleve('2026-11-08')));
     const fetchFn = vi
       .fn<FetchLike>()
-      .mockResolvedValueOnce(jsonResponse({ ok: true, fileUrl: 'u' }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true, path: 'p' }))
       .mockRejectedValueOnce(new TypeError('Failed to fetch'));
 
     const result = await flushQueue(store, settings, fetchFn);

@@ -37,7 +37,7 @@ export default defineConfig({
       manifest: {
         name: 'Relevés cuisine',
         short_name: 'Relevés',
-        description: 'Tableau journalier de la cuisine, envoyé en PDF sur Google Drive.',
+        description: 'Tableau journalier de la cuisine, envoyé en PDF sur kDrive.',
         lang: 'fr',
         display: 'standalone',
         background_color: '#f6f4ef',

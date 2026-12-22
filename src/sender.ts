@@ -4,7 +4,8 @@ import type { Settings, Store } from './store';
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
 export interface SendResult {
-  readonly fileUrl: string;
+  /** Where the PDF was stored, e.g. "CUISINE/TABLEAU DE BORD/2026/DÉCEMBRE/05.pdf" */
+  readonly path: string;
 }
 
 export interface FlushResult {
@@ -28,7 +29,7 @@ export async function sendPayload(settings: Settings, payload: Payload, fetchFn:
   });
 
   if (!response.ok) {
-    throw new Error(`Le serveur Google a répondu ${response.status}.`);
+    throw new Error(`Le script Google a répondu ${response.status}.`);
   }
 
   let body: unknown;
@@ -41,11 +42,11 @@ export async function sendPayload(settings: Settings, payload: Payload, fetchFn:
   if (typeof body !== 'object' || body === null) {
     throw new Error("Réponse inattendue de Google : vérifie l'adresse du script dans les réglages.");
   }
-  const { ok, fileUrl, error } = body as { ok?: unknown; fileUrl?: unknown; error?: unknown };
+  const { ok, path, error } = body as { ok?: unknown; path?: unknown; error?: unknown };
   if (ok !== true) {
     throw new Error(typeof error === 'string' ? error : "L'envoi a échoué.");
   }
-  return { fileUrl: typeof fileUrl === 'string' ? fileUrl : '' };
+  return { path: typeof path === 'string' ? path : '' };
 }
 
 function describeError(error: unknown): string {
